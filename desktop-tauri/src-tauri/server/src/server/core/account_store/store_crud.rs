@@ -106,6 +106,43 @@ pub(crate) fn normalize_rpm_wait_seconds(value: &Value) -> Result<u64, AccountSt
     }
 }
 
+/// 账号「允许的客户端」白名单的条数上限。
+pub(crate) const MAX_ALLOWED_CLIENTS: usize = 64;
+
+/// 归一 `allowedClients` 补丁值：客户端 id 的字符串数组（内置 id、`custom:xxx`、`other`），
+/// 去空、去重（忽略大小写），最多 [`MAX_ALLOWED_CLIENTS`] 项、每项最长 80 字符。
+/// 空数组合法（= 不限制）。
+pub(crate) fn normalize_allowed_clients(value: &Value) -> Result<Vec<String>, AccountStoreError> {
+    let Some(list) = value.as_array() else {
+        return Err(AccountStoreError::bad_request("允许的客户端必须是客户端标识数组"));
+    };
+    if list.len() > MAX_ALLOWED_CLIENTS {
+        return Err(AccountStoreError::bad_request(format!(
+            "允许的客户端最多 {} 项",
+            MAX_ALLOWED_CLIENTS
+        )));
+    }
+    let mut next: Vec<String> = Vec::with_capacity(list.len());
+    for item in list {
+        let Some(id) = item.as_str().map(str::trim).filter(|id| !id.is_empty()) else {
+            return Err(AccountStoreError::bad_request("允许的客户端名单里只能填客户端标识"));
+        };
+        if id.len() > 80
+            || !id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':'))
+        {
+            return Err(AccountStoreError::bad_request(
+                "客户端标识无效：只允许字母、数字、-、_、:，最长 80 个字符",
+            ));
+        }
+        if !next.iter().any(|known| known.eq_ignore_ascii_case(id)) {
+            next.push(id.to_string());
+        }
+    }
+    Ok(next)
+}
+
 /// 归一 `codexServiceTier` 补丁值：空串/null = 跟随默认，其余支持 default / priority / ultrafast。
 pub(crate) fn normalize_codex_service_tier(value: &Value) -> Result<&'static str, AccountStoreError> {
     if value.is_null() {
@@ -761,7 +798,7 @@ impl AccountStore {
     }
 
     /// 新建账号表单可能附带的账号级设置字段（不参与提供商凭证归一化）。
-    pub(crate) const INITIAL_SETTING_KEYS: [&'static str; 10] = [
+    pub(crate) const INITIAL_SETTING_KEYS: [&'static str; 11] = [
         "enabled",
         "checkinEnabled",
         "allowRouteSkip",
@@ -772,6 +809,7 @@ impl AccountStore {
         "userAgent",
         "usageQuery",
         "limiterGroups",
+        "allowedClients",
     ];
 
     /// 从请求体剥离账号级设置键（供插件手动凭证归一化前清理未知字段）。
@@ -824,6 +862,9 @@ impl AccountStore {
         }
         if let Some(value) = object.get("limiterGroups") {
             limiter::normalize_groups(value).map_err(AccountStoreError::bad_request)?;
+        }
+        if let Some(value) = object.get("allowedClients") {
+            normalize_allowed_clients(value)?;
         }
         Ok(())
     }
@@ -1063,6 +1104,29 @@ impl AccountStore {
                 } else {
                     format!("超速最长等待 → {next} 秒")
                 });
+            }
+        }
+
+        if let Some(value) = patch.get("allowedClients") {
+            // 账号的「允许的客户端」白名单：空 = 不限制（删键），非空 = 只放行名单内的客户端
+            // （选路见 `routing::client_allowed`）。
+            let next = normalize_allowed_clients(value)?;
+            let current = record
+                .get("allowedClients")
+                .and_then(Value::as_array)
+                .map(|list| list.iter().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>())
+                .unwrap_or_default();
+            if next != current {
+                if next.is_empty() {
+                    record.remove("allowedClients");
+                    changes.push("允许的客户端 → 不限制".to_string());
+                } else {
+                    record.set("allowedClients", Value::Array(next.iter().map(|id| Value::String(id.clone())).collect()));
+                    changes.push(format!(
+                        "允许的客户端 → {}",
+                        next.iter().map(|id| crate::server::core::routing::client_label(id)).collect::<Vec<_>>().join("、")
+                    ));
+                }
             }
         }
 
