@@ -150,7 +150,7 @@ fn preview_json(state: &ServerState, payload: Preview) -> Value {
     let rpm_used = state.upstream().rate_limiter().used_snapshot();
     let meta = routing::PlanMeta { strategy: settings.strategy, sunk: &sunk, resting: &resting, open: &open,
         limiter_blocked: &limiter, limiter_reasons: Some(&limiter_reasons), limiter_deprioritized: Some(&limiter_deprioritized), cursor: None, provider_cursors: None, sticky_account: None,
-        sticky_beats_order: settings.priority.sticky_beats_order(), rpm_used: Some(&rpm_used) };
+        sticky_beats_order: settings.priority.sticky_beats_order(), rpm_used: Some(&rpm_used), client: None };
     let mut plan = routing::plan_route(&candidates, &keys, &counts, &[], now, &meta);
     if payload.fail_first {
         if let Some(first) = plan.ordered.first() {
