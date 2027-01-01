@@ -32,6 +32,7 @@ import { allAccounts, findAccount, syncBalancesSnapshot } from './accounts-data'
 import { refreshSavedAccounts, updateAccountConfirmed } from './accounts-update'
 import { draftOfProxy, ProxyForm, readProxyDraft, type ProxyDraft, type ProxyPayload } from './accounts-proxy-form'
 import { UserAgentInput, useUserAgentPresets, userAgentEditable } from './add-account-user-agent'
+import { clientIdentificationApi } from './settings-client-identification'
 import {
   AccountSettingsIcon, BalanceTokenField, CustomCredentialFields, ProviderSection, SettingGroup,
   type ProviderSettings,
@@ -53,6 +54,20 @@ function peersOf(account: AccountLike, all: AccountLike[]): AccountLike[] {
 
 function labelOf(account: AccountLike | null | undefined): string {
   return displayNameOf(account) || account?.id || ''
+}
+
+type ClientOption = { id: string; name: string }
+
+/** 未识别客户端的名单 id：请求没带可辨认的客户端标识时，后端就按它比对。 */
+const UNIDENTIFIED_CLIENT = 'other'
+
+function allowedClientsOf(account: AccountLike | null | undefined): string[] {
+  return Array.isArray(account?.allowedClients) ? account.allowedClients.filter((id): id is string => typeof id === 'string') : []
+}
+
+/** 客户端 id 的展示名：目录里查得到用目录名，`other` 显示「未识别客户端」，其余原样显示 id。 */
+function clientLabelOf(id: string, options: ClientOption[]): string {
+  return options.find(client => client.id === id)?.name || (id === UNIDENTIFIED_CLIENT ? t('未识别客户端') : id)
 }
 
 export function AccountSettingsDialog({ id, onClose, initialAccount, routeContext }: {
@@ -106,6 +121,21 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
   const [rpmWaitDraft, setRpmWaitDraft] = React.useState(() =>
     String(typeof account?.rpmWaitSeconds === 'number' ? account.rpmWaitSeconds : RPM_WAIT_DEFAULT),
   )
+  // 「允许的客户端」草稿（空数组 = 不限制）：元素是客户端 id（内置 / custom:xxx / other）
+  const [allowedClients, setAllowedClients] = React.useState<string[]>(() => allowedClientsOf(account))
+  // 可选的客户端目录（内置 + 自定义）：从「客户端识别」设置读一次；读不到时已选项仍按 id 显示
+  const [clientOptions, setClientOptions] = React.useState<ClientOption[]>([])
+  React.useEffect(() => {
+    let alive = true
+    void clientIdentificationApi.load().then(view => {
+      if (!alive) return
+      setClientOptions([
+        ...view.builtins.map(client => ({ id: client.id, name: client.name })),
+        ...view.config.clients.map(client => ({ id: client.id, name: client.name })),
+      ])
+    }).catch(() => { /* 目录读不到：只影响下拉里能加哪些，不影响已选项的保存 */ })
+    return () => { alive = false }
+  }, [])
   const [codexTierDraft, setCodexTierDraft] = React.useState(() => String(account?.codexServiceTier || ''))
   const [confirming, setConfirming] = React.useState(false)
   const actionLock = React.useRef(false)
@@ -113,7 +143,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
   const panePositions = React.useRef<Partial<Record<PaneId, number>>>({})
   const initial = React.useRef({
     enabled, allowRouteSkip, name, userAgent, proxyDraft, planChannel, usageDraft,
-    balanceQueryDraft, limiterDraft, concDraft, rpmDraft, rpmWaitDraft, codexTierDraft, noAuthDraft,
+    balanceQueryDraft, limiterDraft, concDraft, rpmDraft, rpmWaitDraft, allowedClients, codexTierDraft, noAuthDraft,
   })
   const credentialLabel = providerOf(account).startsWith('custom-') ? t('凭证设置') : t('凭证与套餐')
   const paneInfo: Record<PaneId, { title: string; description: string; icon: string }> = {
@@ -218,7 +248,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
     basic: enabled !== before.enabled || allowRouteSkip !== before.allowRouteSkip
       || (name.trim() || before.name) !== before.name || userAgent.trim() !== before.userAgent
       || concDraft !== before.concDraft || rpmDraft !== before.rpmDraft || rpmWaitDraft !== before.rpmWaitDraft
-      || codexTierDraft !== before.codexTierDraft,
+      || !same(allowedClients, before.allowedClients) || codexTierDraft !== before.codexTierDraft,
     credential: Boolean(balanceToken.trim() || apiKeyDraft.trim())
       || noAuthDraft !== before.noAuthDraft || planChannel !== before.planChannel,
     query: !same(usageDraft, before.usageDraft) || !same(balanceQueryDraft, before.balanceQueryDraft),
@@ -507,6 +537,9 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
       ...(rpmRaw !== rpmCurrent ? { maxRpm: rpmRaw } : {}),
       ...(rpmWaitRaw !== rpmWaitCurrent ? { rpmWaitSeconds: rpmWaitRaw } : {}),
     }
+    // 允许的客户端：只在真的改了时带上（后端把空数组解释成「不限制」）
+    const allowedClientsCurrent = allowedClientsOf(target)
+    const allowedClientsPatch: Record<string, unknown> = same(allowedClients, allowedClientsCurrent) ? {} : { allowedClients }
     if (providerPatch && !await askConfirmation(t('保存提供商共用配置？'),
       t('「{name}」名下 {count} 个账号共用这些连接设置。修改协议或 Base URL 可能中断正在进行的请求。',
         { name: provider?.name || provider?.id || '', count: providerCount }), t('确认保存'))) return
@@ -548,6 +581,7 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
         ...credentialPatch,
         ...concPatch,
         ...rpmPatch,
+        ...allowedClientsPatch,
         ...(balanceQueryPatch ? { balanceQuery: balanceQueryPatch } : {}),
         ...(usageChanges && 'patch' in usageChanges ? usageChanges.patch : {}),
         ...(limiterChanges && 'patch' in limiterChanges ? limiterChanges.patch : {}),
@@ -750,6 +784,35 @@ export function AccountSettingsDialog({ id, onClose, initialAccount, routeContex
                             </SelectContent>
                           </Select>
                         </Field> : null}
+                        <Field className='acct-dlg-field'>
+                          <FieldLabel>{t('允许的客户端')}</FieldLabel>
+                          <FieldDescription>
+                            {t('留空不限制；选了之后，这个账号只接名单内客户端的请求，其他客户端会顺延到别的账号或渠道。')}
+                          </FieldDescription>
+                          {allowedClients.length ? <div className='flex flex-wrap gap-1.5'>
+                            {allowedClients.map(id => (
+                              <span key={id} className='inline-flex items-center gap-1 rounded-md border border-hairline bg-surface-inset px-2 py-1 text-xs text-foreground'>
+                                {clientLabelOf(id, clientOptions)}
+                                <Button variant='ghost' size='icon-xs' disabled={interactionBusy}
+                                  aria-label={t('移除 {name}', { name: clientLabelOf(id, clientOptions) })}
+                                  onClick={() => setAllowedClients(current => current.filter(item => item !== id))}>×</Button>
+                              </span>
+                            ))}
+                          </div> : null}
+                          <Select value='' onValueChange={id => {
+                            if (!id || allowedClients.includes(id)) return
+                            setAllowedClients(current => [...current, id])
+                          }}>
+                            <SelectTrigger className='w-[220px]' aria-label={t('允许的客户端')}>
+                              <SelectValue>{t('添加客户端…')}</SelectValue>
+                            </SelectTrigger>
+                            <SelectContent>
+                              {[...clientOptions, { id: UNIDENTIFIED_CLIENT, name: t('未识别客户端') }]
+                                .filter(client => !allowedClients.includes(client.id))
+                                .map(client => <SelectItem key={client.id} value={client.id}>{client.name}</SelectItem>)}
+                            </SelectContent>
+                          </Select>
+                        </Field>
                       </SettingGroup>
                       <p className='detail acct-dlg-hint'>{concDefault > 0
                         ? t('并发 0 = 按本家默认 {default}；速率 0 = 不限', { default: concDefault }) : t('0 = 不限')}</p>
