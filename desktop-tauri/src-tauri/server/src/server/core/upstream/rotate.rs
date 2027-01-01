@@ -341,6 +341,14 @@ fn select_target_account_sync(
     // 三级选择共用
     let LimiterRouteFilter { candidates, blocked_ids: balance_blocked_ids, blocked_reasons: limiter_reasons, deprioritized: limiter_deprioritized } = filter_limiter_blocked(&accounts, keys, pinned);
 
+    // 按客户端放行：配了「允许的客户端」且名单里没有当前客户端的账号不参与本轮选路。
+    // `plan_route` 会把它们记进 blocked 并写明原因；这里再从候选里剔除一次，是因为
+    // 下面第二级「冷却兜底」直接遍历候选，不再经过 plan_route。
+    let (candidates, client_blocked_ids) = routing::retain_client_allowed(
+        candidates,
+        request_routing.client.as_deref(),
+    );
+
     // 在途计数快照取一次（锁是纳秒级的内存操作，见 connections.rs）：
     // 第一级与第二级共用同一份，两级看到的「谁在忙」是同一时刻的事实。
     let mut counts = request_connection_counts(service, tried_ids, request_routing.group.is_some());
@@ -439,6 +447,7 @@ fn select_target_account_sync(
             sticky_account: snap.sticky_hit.as_deref(),
             sticky_beats_order: settings.priority.sticky_beats_order(),
             rpm_used: Some(&rpm_used),
+            client: request_routing.client.as_deref(),
         },
     );
     // 粘性命中项没有排到第 1 位：这一次请求用不上它，照常消耗一格环位重排。
@@ -463,6 +472,7 @@ fn select_target_account_sync(
                 sticky_account: snap.sticky_hit.as_deref(),
                 sticky_beats_order: settings.priority.sticky_beats_order(),
                 rpm_used: Some(&rpm_used),
+                client: request_routing.client.as_deref(),
             },
         );
     }
@@ -550,6 +560,15 @@ fn select_target_account_sync(
                     balance_blocked_ids.len()
                 ),
             ).with_route_snapshot(decision.clone()));
+        }
+        // 有账号只因客户端白名单被跳过、剩下的候选又一个启用的都没有：这条路由对当前客户端
+        // 没有可用渠道。比「所有账号均已禁用」更准确，也告诉用户该换模型还是换客户端。
+        if !client_blocked_ids.is_empty() {
+            let client = request_routing.client.as_deref().unwrap_or("");
+            return Err(GatewayError::with_status(
+                403,
+                routing::client_blocked_message(client, client_blocked_ids.len()),
+            ).with_code("client_not_allowed").with_route_snapshot(decision.clone()));
         }
         return Err(GatewayError::with_status(
             503,
@@ -833,6 +852,7 @@ fn plan_parallel_candidates_sync(
             sticky_account: snap.sticky_hit.as_deref(),
             sticky_beats_order: settings.priority.sticky_beats_order(),
             rpm_used: Some(&rpm_used),
+            client: request_routing.client.as_deref(),
         },
     );
     let sticky_first = snap.sticky_hit.as_deref().is_some_and(|hit| {
@@ -861,6 +881,7 @@ fn plan_parallel_candidates_sync(
                 sticky_account: snap.sticky_hit.as_deref(),
                 sticky_beats_order: settings.priority.sticky_beats_order(),
                 rpm_used: Some(&rpm_used),
+                client: request_routing.client.as_deref(),
             },
         );
     }
@@ -1233,6 +1254,7 @@ pub(super) fn pick_next_account_with_floor(
         sticky_account: None,
         sticky_beats_order: settings.priority.sticky_beats_order(),
         rpm_used: Some(&rpm_used),
+        client: request_routing.client.as_deref(),
     };
     let mut plan = routing::plan_route(&candidates, keys, &counts, tried_ids, now, &meta);
     if let Some(floor) = context_failover_floor {
