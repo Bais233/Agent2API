@@ -248,6 +248,12 @@ export type AccountRecord = {
   maxConcurrent?: number
   maxRpm?: number
   rpmWaitSeconds?: number
+  /**
+   * 「允许的客户端」白名单（客户端 id：内置如 `workbuddy`、自定义 `custom:xxx`、未识别 `other`）。
+   * 后端只在非空时注入；缺省 / 空 = 不限制。选路据此跳过名单外的客户端
+   * （见后端 `routing::client_allowed`）。
+   */
+  allowedClients?: string[]
   codexServiceTier?: string
   allowRouteSkip?: boolean
   checkinAt?: number
