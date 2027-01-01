@@ -595,7 +595,7 @@ impl UpstreamService {
             vision_compat::RequestVision::capture(&request.body)?
         } else { None };
         let route_vision = vision.clone();
-        let routing = if let Some(resumed) = &resumed_vision { resumed.routing.clone() } else {
+        let mut routing = if let Some(resumed) = &resumed_vision { resumed.routing.clone() } else {
             crate::server::core::blocking::run(move || {
                 route_context::RequestRouting::capture_request_with_vision(&route_model, &route_store, &route_body, route_scope.as_ref(), ignore_route,
                     route_vision.as_ref().map(|vision| &vision.settings))
@@ -695,6 +695,8 @@ impl UpstreamService {
             }
         });
         let prompt = config.prompt_plan().with_request(&prompt_request);
+        // 选路按客户端放行：把识别出的客户端挂到路由上下文，配了「允许的客户端」的账号据此过滤。
+        routing.client = Some(prompt_request.client.clone());
         // 图片压缩设置是 `Copy`，拷一份随上下文带下去（不借用 config，省去生命周期约束）
         let image_compress = *config.image_compress_settings();
         // Key 的提供商白名单随请求带进转发上下文：它要活过整条转发链
