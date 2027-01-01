@@ -18,6 +18,9 @@ pub(crate) struct RequestRouting {
     vision_model: Option<String>,
     pub api_key_id: Option<String>,
     pub api_key_name: Option<String>,
+    /// 本次请求识别出的客户端 id（`client::identify` 的结果；未识别为 `other`）。
+    /// 由转发入口在拿到请求遥测后填入，选路据此过滤配了「允许的客户端」的账号。
+    pub client: Option<String>,
 }
 
 impl RequestRouting {
@@ -49,7 +52,7 @@ impl RequestRouting {
         Self { settings: profiles.settings_without_group(model, base), profile: profiles.effective(model).cloned(),
             scope: profiles.scope(model).to_string(), captured_at: now, group: None,
             account_id: None, allowed_accounts: None, require_account: false, strict_vision: false, vision_model: None,
-            api_key_id: None, api_key_name: None,
+            api_key_id: None, api_key_name: None, client: None,
             group_projection: Default::default(), positions }
     }
 
