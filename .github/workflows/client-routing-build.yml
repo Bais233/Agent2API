@@ -1,0 +1,304 @@
+name: Client Routing Build
+
+# 自建云端打包：fork 里用不了上游的 build.yml / test-build.yml（它们只往官方私有的
+# 构建仓库派活），这里把前端产物重建 + 服务端编译 + 打包全部放在本仓库完成。
+#
+#   frontend  ── 重建 desktop-tauri/ui（入库产物必须与源码同源，服务端运行时读的就是它）
+#     ├─ server-linux-amd64 / arm64 ── cargo build --release -p agent2api-server → tar.gz
+#     ├─ server-windows-amd64        ── 同上 → zip
+#     └─ docker-amd64 / arm64        ── docker buildx build → docker save 的镜像 tar
+#
+# 产物只挂在运行页底部的 Artifacts 区（保留 14 天），不发 Release。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: '要构建的分支 / 提交（默认 client-routing）'
+        required: false
+        default: 'client-routing'
+        type: string
+      frontend_only:
+        description: '只重建前端产物（顺带做 tsc 类型检查与多语言校验）'
+        required: false
+        default: false
+        type: boolean
+      linux_server_amd64:
+        description: 'Linux 服务端（amd64，.tar.gz）'
+        required: false
+        default: true
+        type: boolean
+      linux_server_arm64:
+        description: 'Linux 服务端（arm64，.tar.gz，交叉编译）'
+        required: false
+        default: false
+        type: boolean
+      windows_server:
+        description: 'Windows 服务端（amd64，.zip）'
+        required: false
+        default: false
+        type: boolean
+      docker_amd64:
+        description: 'Docker 镜像（linux/amd64，.tar）'
+        required: false
+        default: true
+        type: boolean
+      docker_arm64:
+        description: 'Docker 镜像（linux/arm64，.tar）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  BUILD_REF: ${{ inputs.ref || 'client-routing' }}
+
+jobs:
+  frontend:
+    name: 重建前端产物
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BUILD_REF }}
+          show-progress: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            desktop-tauri/ui-kit/package-lock.json
+            desktop-tauri/ui-islands/package-lock.json
+            desktop-tauri/mobile/package-lock.json
+            desktop-tauri/i18n/package-lock.json
+
+      - name: 安装依赖
+        run: |
+          npm --prefix desktop-tauri/ui-kit ci
+          npm --prefix desktop-tauri/ui-islands ci
+          npm --prefix desktop-tauri/mobile ci
+          npm --prefix desktop-tauri/i18n ci
+
+      - name: 多语言缺词与占位符校验
+        run: npm --prefix desktop-tauri/i18n run check
+
+      - name: 前端核心链路单元测试
+        run: npm --prefix desktop-tauri/ui-islands test
+
+      - name: 重建产物（岛产物带 tsc 类型检查）
+        run: |
+          npm --prefix desktop-tauri/ui-islands run build
+          npm --prefix desktop-tauri/mobile run build
+          npm --prefix desktop-tauri/i18n run build
+
+      - name: 上传前端产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui
+          path: desktop-tauri/ui
+          retention-days: 14
+          if-no-files-found: error
+
+  server-linux-amd64:
+    name: Linux 服务端 (amd64)
+    if: ${{ !inputs.frontend_only && inputs.linux_server_amd64 }}
+    needs: frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BUILD_REF }}
+          show-progress: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri -> target
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui
+          path: desktop-tauri/ui
+      - name: 编译服务端
+        working-directory: desktop-tauri/src-tauri
+        run: cargo build --locked --release -p agent2api-server --bin agent2api-server
+      - name: 打包
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="agent2api-server-linux-amd64-${GITHUB_SHA::8}"
+          mkdir -p "dist/$name"
+          cp target/release/agent2api-server "dist/$name/"
+          cp -r desktop-tauri/ui "dist/$name/ui"
+          cp LICENSE "dist/$name/"
+          cp -r licenses "dist/$name/licenses"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          ls -la dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent2api-server-linux-amd64
+          path: dist/*.tar.gz
+          retention-days: 14
+          if-no-files-found: error
+
+  server-linux-arm64:
+    name: Linux 服务端 (arm64)
+    if: ${{ !inputs.frontend_only && inputs.linux_server_arm64 }}
+    needs: frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+      CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
+      AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BUILD_REF }}
+          show-progress: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri -> target
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui
+          path: desktop-tauri/ui
+      - name: 安装交叉编译工具链
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+      - name: 编译服务端
+        working-directory: desktop-tauri/src-tauri
+        run: cargo build --locked --release -p agent2api-server --bin agent2api-server --target aarch64-unknown-linux-gnu
+      - name: 打包
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="agent2api-server-linux-arm64-${GITHUB_SHA::8}"
+          mkdir -p "dist/$name"
+          cp target/aarch64-unknown-linux-gnu/release/agent2api-server "dist/$name/"
+          cp -r desktop-tauri/ui "dist/$name/ui"
+          cp LICENSE "dist/$name/"
+          cp -r licenses "dist/$name/licenses"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          ls -la dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent2api-server-linux-arm64
+          path: dist/*.tar.gz
+          retention-days: 14
+          if-no-files-found: error
+
+  server-windows-amd64:
+    name: Windows 服务端 (amd64)
+    if: ${{ !inputs.frontend_only && inputs.windows_server }}
+    needs: frontend
+    runs-on: windows-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BUILD_REF }}
+          show-progress: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri -> target
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui
+          path: desktop-tauri/ui
+      - name: 编译服务端
+        working-directory: desktop-tauri/src-tauri
+        run: cargo build --locked --release -p agent2api-server --bin agent2api-server
+      - name: 打包
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "agent2api-server-windows-amd64-$($env:GITHUB_SHA.Substring(0, 8))"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          Copy-Item target/release/agent2api-server.exe "dist/$name/"
+          Copy-Item desktop-tauri/ui "dist/$name/ui" -Recurse
+          Copy-Item LICENSE "dist/$name/"
+          Copy-Item licenses "dist/$name/licenses" -Recurse
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+          Get-ChildItem dist | Select-Object Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent2api-server-windows-amd64
+          path: dist/*.zip
+          retention-days: 14
+          if-no-files-found: error
+
+  docker-amd64:
+    name: Docker 镜像 (amd64)
+    if: ${{ !inputs.frontend_only && inputs.docker_amd64 }}
+    needs: frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BUILD_REF }}
+          show-progress: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui
+          path: desktop-tauri/ui
+      - name: 构建镜像
+        run: |
+          set -euo pipefail
+          tag="agent2api-client-routing:${GITHUB_SHA::8}"
+          docker buildx build --platform linux/amd64 -t "$tag" --load .
+          mkdir -p dist
+          docker save -o "dist/agent2api-docker-amd64-${GITHUB_SHA::8}.tar" "$tag"
+          docker image inspect "$tag" --format '{{.Id}} {{.Size}}'
+          ls -la dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent2api-docker-amd64
+          path: dist/*.tar
+          retention-days: 14
+          if-no-files-found: error
+
+  docker-arm64:
+    name: Docker 镜像 (arm64)
+    if: ${{ !inputs.frontend_only && inputs.docker_arm64 }}
+    needs: frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.BUILD_REF }}
+          show-progress: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ui
+          path: desktop-tauri/ui
+      - name: 安装 qemu（最后的运行镜像阶段需要）
+        run: docker run --privileged --rm tonistigi/binfmt --install arm64
+      - name: 构建镜像
+        run: |
+          set -euo pipefail
+          tag="agent2api-client-routing:${GITHUB_SHA::8}-arm64"
+          docker buildx build --platform linux/arm64 -t "$tag" --load .
+          mkdir -p dist
+          docker save -o "dist/agent2api-docker-arm64-${GITHUB_SHA::8}.tar" "$tag"
+          docker image inspect "$tag" --format '{{.Id}} {{.Size}}'
+          ls -la dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent2api-docker-arm64
+          path: dist/*.tar
+          retention-days: 14
+          if-no-files-found: error
