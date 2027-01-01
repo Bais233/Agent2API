@@ -86,6 +86,12 @@ export function accountPatchConfirmed(account: AccountRecord, patch: Record<stri
     if (key === 'rpmWaitSeconds') {
       return Number(account.rpmWaitSeconds ?? 60) === Number(value)
     }
+    // 允许的客户端：后端归一后可能去重 / 去空，且「不限制」时公开形态里没有这个键 —— 按集合比
+    if (key === 'allowedClients') {
+      const next = Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : []
+      const current = Array.isArray(account.allowedClients) ? account.allowedClients : []
+      return next.length === current.length && next.every(id => current.includes(id))
+    }
     if (key === 'limiterGroups') {
       return Array.isArray(value) && Array.isArray(account.limiterGroups)
         && sameValue(normalizedGroups(account.limiterGroups), normalizedGroups(value as LimiterGroup[]))
