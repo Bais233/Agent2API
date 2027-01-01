@@ -626,6 +626,15 @@ impl AccountStore {
                     "rpmWaitSeconds".to_string(),
                     Value::from(rpm_wait_seconds_public(record.get("rpmWaitSeconds"))),
                 );
+                // 账号的「允许的客户端」白名单：选路（`routing::client_allowed`）与账号设置读同一份。
+                // 不限制时不带这个键，老账号的公开形态保持原样。
+                if let Some(list) = record
+                    .get("allowedClients")
+                    .and_then(Value::as_array)
+                    .filter(|list| !list.is_empty())
+                {
+                    fields.insert("allowedClients".to_string(), Value::Array(list.clone()));
+                }
                 if let Some(tier) = record
                     .get("codexServiceTier")
                     .and_then(Value::as_str)
