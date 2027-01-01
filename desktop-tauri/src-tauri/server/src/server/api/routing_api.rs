@@ -301,6 +301,7 @@ pub(crate) fn queue_for_accounts(state: &ServerState, model: Option<String>, acc
         sticky_account: None,
         sticky_beats_order: settings.priority.sticky_beats_order(),
         rpm_used: Some(&rpm_used),
+        client: None,
     };
     let plan = routing::plan_route(&scoped, &keys, &counts, &[], now, &meta);
     let entry_json = |entry: &routing::PlanEntry| {
