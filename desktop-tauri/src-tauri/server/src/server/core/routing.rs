@@ -494,8 +494,8 @@ pub struct PlanEntry {
     pub id: String,
     pub name: String,
     pub provider: String,
-    /// 状态码：`usable` / `tried` / `disabled` / `cooldown` / `concurrency` /
-    /// `rate-limit` / `limiter` / `no-credentials`
+    /// 状态码：`usable` / `tried` / `disabled` / `client-restricted` / `cooldown` /
+    /// `concurrency` / `rate-limit` / `limiter` / `no-credentials`
     ///
     /// `concurrency` / `rate-limit` 在 `ordered` 末尾时表示「并发或速率已满、排队等配额」。
     pub state: &'static str,
@@ -541,6 +541,9 @@ pub struct PlanMeta<'a> {
     pub sticky_beats_order: bool,
     /// 各账号最近 60 秒滑窗内已发出的请求数（`None` = 不做本地 RPM 过滤）
     pub rpm_used: Option<&'a HashMap<String, usize>>,
+    /// 当前请求的客户端标识（内置 id / `custom:` id / `other`，见 `client::identify`）。
+    /// `None` 或空串 = 不按客户端过滤（界面预演、没有请求上下文的调用）。
+    pub client: Option<&'a str>,
 }
 
 /// 时间戳 → 「HH:MM」短文案（原因句里用，按**操作者本机时区** —— 与请求
@@ -653,6 +656,88 @@ pub fn provider_sizes(accounts: &[Value]) -> Vec<(String, usize)> {
     sizes
 }
 
+// ─── 按客户端放行 ─────────────────────────────────────────────
+//
+// 账号公开形态上的 `allowedClients`（客户端 id 数组）：留空 / 缺键 = 不限制，
+// 非空 = 只允许名单内的客户端使用这个账号。客户端 id 来自逐请求的识别结果
+// （`client::identify`：内置 id 如 `workbuddy`、自定义 `custom:xxx`，未识别为
+// `other`）。与模型权限（`route_allowed`）同一层：在 `plan_route` 里把不合
+// 格的候选挡在可用清单之外，转发自然顺延到别的账号 / 别的家。
+
+/// 账号公开形态里的「允许的客户端」白名单；非空才生效，空 / 缺键 / 类型不对一律按不限制。
+pub fn allowed_clients(account: &Value) -> Option<&[Value]> {
+    account
+        .get("allowedClients")?
+        .as_array()
+        .filter(|list| !list.is_empty())
+        .map(Vec::as_slice)
+}
+
+/// 这个账号是否配置了客户端白名单（配置了的账号才会被按客户端过滤）。
+pub fn client_restricted(account: &Value) -> bool {
+    allowed_clients(account).is_some()
+}
+
+/// 当前客户端能否使用这个账号：没配白名单 = 谁都能用；配了就看名单里有没有它
+/// （id 比对忽略大小写；未识别的客户端以 `other` 入名单）。
+pub fn client_allowed(account: &Value, client: &str) -> bool {
+    let Some(list) = allowed_clients(account) else { return true };
+    let client = if client.is_empty() { "other" } else { client };
+    list.iter().any(|id| id.as_str().is_some_and(|id| id.eq_ignore_ascii_case(client)))
+}
+
+/// 从候选清单里剔除当前客户端不能用的账号，返回 `(剩下的候选, 被剔除的账号 id)`。
+/// `client` 为空（没有请求上下文）时原样返回。
+pub fn retain_client_allowed(candidates: Vec<Value>, client: Option<&str>) -> (Vec<Value>, Vec<String>) {
+    let Some(client) = client.filter(|client| !client.is_empty()) else { return (candidates, Vec::new()) };
+    let mut kept = Vec::with_capacity(candidates.len());
+    let mut removed = Vec::new();
+    for account in candidates {
+        if client_allowed(&account, client) {
+            kept.push(account);
+        } else {
+            removed.push(account_id(&account).unwrap_or("").to_string());
+        }
+    }
+    (kept, removed)
+}
+
+/// 客户端 id 的可读名字：内置客户端按 id 查目录，自定义客户端走
+/// `client::display_name`；`other` 与空值统一显示为「未识别客户端」。
+pub fn client_label(client: &str) -> String {
+    if client.is_empty() || client == "other" {
+        return "未识别客户端".to_string();
+    }
+    if let Some(builtin) = crate::server::core::client::catalog::builtin(client) {
+        return builtin.name.to_string();
+    }
+    let name = crate::server::core::client::display_name(client, "");
+    if name.is_empty() { client.to_string() } else { name }
+}
+
+/// 账号白名单的可读文案（原因句与报错里用）：`「WorkBuddy」「DeepSeek Harness」`。
+fn client_allow_list_text(account: &Value) -> String {
+    allowed_clients(account)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(|id| format!("「{}」", client_label(id)))
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default()
+}
+
+/// 当前客户端在这条路由里无渠道可用时的报错文案：候选里有账号只因客户端白名单被跳过、
+/// 其余又都不可用时返回，告诉用户换模型或换一个名单内的客户端。
+pub fn client_blocked_message(client: &str, skipped: usize) -> String {
+    let label = client_label(client);
+    let skipped_text = if skipped > 1 { format!("（{skipped} 个账号不允许它使用）") } else { String::new() };
+    format!(
+        "当前客户端不可用该渠道{skipped_text}，请切换模型，或改用允许使用该渠道的客户端（例如 DeepSeek Harness、Claude Code、Codex）。当前客户端：{label}"
+    )
+}
+
 /// 生成一份完整的选路计划（转发选路与队列端点共用的**唯一**排序实现）。
 ///
 /// `excluded` 是本轮已试过的账号（429 降级 / 失败顺延），它们进 `blocked`
@@ -690,6 +775,15 @@ pub fn plan_route(
         if matches!(account.get("enabled"), Some(Value::Bool(false))) {
             blocked.push(entry("disabled", "已禁用，不参与转发".to_string()));
             continue;
+        }
+        if let Some(client) = meta.client.filter(|client| !client.is_empty()) {
+            if !client_allowed(account, client) {
+                blocked.push(entry(
+                    "client-restricted",
+                    format!("账号只允许 {} 使用，当前客户端「{}」不在名单内，已跳过", client_allow_list_text(account), client_label(client)),
+                ));
+                continue;
+            }
         }
         if matches!(account.get("needsRelogin"), Some(Value::Bool(true))) {
             blocked.push(entry("no-credentials", "登录凭证已失效，重新登录后才能接请求".to_string()));
@@ -992,6 +1086,7 @@ mod tests {
             sticky_account: None,
             sticky_beats_order: true,
             rpm_used: None,
+            client: None,
         }
     }
 
@@ -1140,6 +1235,7 @@ mod tests {
             sticky_account: Some("a3"),
             sticky_beats_order: true,
             rpm_used: None,
+            client: None,
         };
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
         let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
@@ -1180,6 +1276,7 @@ mod tests {
             sticky_account: Some("b1"),
             sticky_beats_order: true,
             rpm_used: None,
+            client: None,
         };
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
         let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
@@ -1212,6 +1309,7 @@ mod tests {
             sticky_account: Some("a2"),
             sticky_beats_order: true,
             rpm_used: None,
+            client: None,
         };
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
         let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
@@ -1264,6 +1362,7 @@ mod tests {
             sticky_account: None,
             sticky_beats_order: true,
             rpm_used: None,
+            client: None,
         };
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
         let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
@@ -1303,6 +1402,7 @@ mod tests {
             sticky_account: None,
             sticky_beats_order: true,
             rpm_used: None,
+            client: None,
         };
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
         let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
@@ -1343,6 +1443,7 @@ mod tests {
             sticky_account: None,
             sticky_beats_order: true,
             rpm_used: None,
+            client: None,
         };
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
         let ordered_ids: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
@@ -1379,6 +1480,7 @@ mod tests {
             sticky_account: Some("a2"),
             sticky_beats_order: false,
             rpm_used: None,
+            client: None,
         };
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &demoted_meta);
         let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
@@ -1422,6 +1524,7 @@ mod tests {
             sticky_account: None,
             sticky_beats_order: true,
             rpm_used: Some(&rpm_used),
+            client: None,
         };
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
         let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
@@ -1461,6 +1564,7 @@ mod tests {
             sticky_account: None,
             sticky_beats_order: true,
             rpm_used: None,
+            client: None,
         };
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
         let order: Vec<&str> = plan.ordered.iter().map(|entry| entry.id.as_str()).collect();
@@ -1512,6 +1616,7 @@ mod tests {
             sticky_account: Some("wb-bad"),
             sticky_beats_order: true,
             rpm_used: None,
+            client: None,
         };
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &meta);
         assert_eq!(plan.ordered.len(), 1);
@@ -1521,6 +1626,105 @@ mod tests {
         assert_eq!(plan.blocked[0].id, "wb-bad");
         assert_eq!(plan.blocked[0].state, "no-credentials");
         assert!(plan.blocked[0].reason.contains("重新登录"));
+    }
+
+    /// 按客户端放行的最小 meta：只带当前客户端，其余状态为空。
+    fn client_meta<'a>(
+        client: Option<&'a str>,
+        numbers: &'a HashMap<String, i64>,
+        ids: &'a std::collections::HashSet<String>,
+    ) -> PlanMeta<'a> {
+        PlanMeta {
+            strategy: RouteStrategy::Order,
+            sunk: numbers,
+            resting: numbers,
+            open: ids,
+            limiter_blocked: ids,
+            limiter_reasons: None,
+            limiter_deprioritized: None,
+            cursor: None,
+            provider_cursors: None,
+            sticky_account: None,
+            sticky_beats_order: true,
+            rpm_used: None,
+            client,
+        }
+    }
+
+    /// 配了白名单的账号只放行名单内客户端；别的客户端来了它进 `blocked`，候选顺延到不限制的账号。
+    #[test]
+    fn client_allow_list_skips_accounts_for_other_clients() {
+        let empty_numbers: HashMap<String, i64> = HashMap::new();
+        let empty_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut restricted = account("wb-1", "A", 100);
+        restricted["allowedClients"] = serde_json::json!(["workbuddy"]);
+        let open = account("dsh-1", "B", 200);
+        let accounts = vec![restricted, open];
+        let keys = CooldownKeys::new("test-model");
+        let counts: HashMap<String, usize> = HashMap::new();
+        let ids = |plan: &RoutePlan| plan.ordered.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>();
+
+        // 名单内的客户端：优先级照常，wb-1 仍排第 1
+        let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &client_meta(Some("workbuddy"), &empty_numbers, &empty_ids));
+        assert_eq!(ids(&plan), vec!["wb-1", "dsh-1"]);
+        assert!(plan.blocked.is_empty());
+
+        // 名单外的客户端：wb-1 被挡下并写明原因，只剩不限制的 dsh-1
+        let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &client_meta(Some("zcode"), &empty_numbers, &empty_ids));
+        assert_eq!(ids(&plan), vec!["dsh-1"]);
+        assert_eq!(plan.blocked.len(), 1);
+        assert_eq!(plan.blocked[0].id, "wb-1");
+        assert_eq!(plan.blocked[0].state, "client-restricted");
+        assert!(plan.blocked[0].reason.contains("WorkBuddy"));
+        assert!(plan.blocked[0].reason.contains("ZCode"));
+
+        // 未识别的客户端（other）同样不在名单里
+        let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &client_meta(Some("other"), &empty_numbers, &empty_ids));
+        assert_eq!(ids(&plan), vec!["dsh-1"]);
+
+        // 名单里写了 other 才放行未识别的请求
+        let mut other_ok = account("wb-1", "A", 100);
+        other_ok["allowedClients"] = serde_json::json!(["workbuddy", "other"]);
+        let plan = plan_route(&[other_ok, open.clone()], &keys, &counts, &[], 1_700_000_000_000, &client_meta(Some("other"), &empty_numbers, &empty_ids));
+        assert_eq!(ids(&plan), vec!["wb-1", "dsh-1"]);
+
+        // 没有请求上下文（界面预演）：不过滤
+        let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &client_meta(None, &empty_numbers, &empty_ids));
+        assert_eq!(ids(&plan), vec!["wb-1", "dsh-1"]);
+        assert!(plan.blocked.is_empty());
+    }
+
+    #[test]
+    fn client_allow_list_helpers_follow_the_same_rules() {
+        let mut restricted = account("wb-1", "A", 100);
+        restricted["allowedClients"] = serde_json::json!(["workbuddy", "custom:raccoon"]);
+        let open = account("dsh-1", "B", 200);
+        let mut empty_list = account("wb-2", "A", 100);
+        empty_list["allowedClients"] = serde_json::json!([]);
+
+        assert!(client_restricted(&restricted));
+        assert!(!client_restricted(&open));
+        assert!(!client_restricted(&empty_list));
+
+        assert!(client_allowed(&open, "zcode"));
+        assert!(client_allowed(&empty_list, "zcode"));
+        assert!(client_allowed(&restricted, "WorkBuddy"));
+        assert!(client_allowed(&restricted, "custom:raccoon"));
+        assert!(!client_allowed(&restricted, "zcode"));
+        assert!(!client_allowed(&restricted, ""));
+
+        let (kept, removed) = retain_client_allowed(vec![restricted.clone(), open.clone()], Some("zcode"));
+        assert_eq!(kept.len(), 1);
+        assert_eq!(removed, vec!["wb-1".to_string()]);
+        let (kept, removed) = retain_client_allowed(vec![restricted.clone(), open.clone()], None);
+        assert_eq!(kept.len(), 2);
+        assert!(removed.is_empty());
+
+        assert_eq!(client_label("workbuddy"), "WorkBuddy");
+        assert_eq!(client_label("other"), "未识别客户端");
+        let message = client_blocked_message("zcode", 2);
+        assert!(message.starts_with("当前客户端不可用该渠道（2 个账号不允许它使用）"));
+        assert!(message.ends_with("当前客户端：ZCode"));
     }
 }
 
