@@ -1659,10 +1659,12 @@ mod tests {
         let mut restricted = account("wb-1", "A", 100);
         restricted["allowedClients"] = serde_json::json!(["workbuddy"]);
         let open = account("dsh-1", "B", 200);
-        let accounts = vec![restricted, open];
+        let accounts = vec![restricted, open.clone()];
         let keys = CooldownKeys::new("test-model");
         let counts: HashMap<String, usize> = HashMap::new();
-        let ids = |plan: &RoutePlan| plan.ordered.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>();
+        fn ids(plan: &RoutePlan) -> Vec<&str> {
+            plan.ordered.iter().map(|entry| entry.id.as_str()).collect()
+        }
 
         // 名单内的客户端：优先级照常，wb-1 仍排第 1
         let plan = plan_route(&accounts, &keys, &counts, &[], 1_700_000_000_000, &client_meta(Some("workbuddy"), &empty_numbers, &empty_ids));
